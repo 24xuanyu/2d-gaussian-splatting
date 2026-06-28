@@ -11,6 +11,7 @@
 
 import os
 import torch
+import torch.nn.functional as F
 from random import randint
 from utils.loss_utils import l1_loss, ssim
 from gaussian_renderer import render, network_gui
@@ -27,6 +28,15 @@ try:
     TENSORBOARD_FOUND = True
 except ImportError:
     TENSORBOARD_FOUND = False
+
+def image_edge_weight(image, min_weight=0.2, sensitivity=2.0):
+    gray = 0.299 * image[0:1] + 0.587 * image[1:2] + 0.114 * image[2:3]
+    grad_x = F.pad(torch.abs(gray[:, :, 1:] - gray[:, :, :-1]), (0, 1, 0, 0))
+    grad_y = F.pad(torch.abs(gray[:, 1:, :] - gray[:, :-1, :]), (0, 0, 0, 1))
+    edge = torch.sqrt(grad_x * grad_x + grad_y * grad_y)
+    edge = edge / (edge.mean().detach() + 1e-6)
+    weight = min_weight + (1.0 - min_weight) * torch.exp(-sensitivity * edge)
+    return weight.detach()
 
 def training(dataset, opt, pipe, testing_iterations, saving_iterations, checkpoint_iterations, checkpoint):
     first_iter = 0
@@ -81,7 +91,11 @@ def training(dataset, opt, pipe, testing_iterations, saving_iterations, checkpoi
         rend_normal  = render_pkg['rend_normal']
         surf_normal = render_pkg['surf_normal']
         normal_error = (1 - (rend_normal * surf_normal).sum(dim=0))[None]
-        normal_loss = lambda_normal * (normal_error).mean()
+        if opt.edge_aware_normal:
+            normal_weight = image_edge_weight(gt_image, opt.normal_edge_weight_min, opt.normal_edge_sensitivity)
+            normal_loss = lambda_normal * (normal_error * normal_weight).sum() / (normal_weight.sum() + 1e-6)
+        else:
+            normal_loss = lambda_normal * (normal_error).mean()
         dist_loss = lambda_dist * (rend_dist).mean()
 
         # loss
@@ -122,6 +136,9 @@ def training(dataset, opt, pipe, testing_iterations, saving_iterations, checkpoi
                 scene.save(iteration)
 
 
+            if opt.visibility_prune:
+                gaussians.add_visibility_stats(visibility_filter, radii)
+
             # Densification
             if iteration < opt.densify_until_iter:
                 gaussians.max_radii2D[visibility_filter] = torch.max(gaussians.max_radii2D[visibility_filter], radii[visibility_filter])
@@ -133,6 +150,15 @@ def training(dataset, opt, pipe, testing_iterations, saving_iterations, checkpoi
                 
                 if iteration % opt.opacity_reset_interval == 0 or (dataset.white_background and iteration == opt.densify_from_iter):
                     gaussians.reset_opacity()
+
+            if opt.visibility_prune and iteration >= opt.visibility_prune_start_iter and iteration % opt.visibility_prune_interval == 0:
+                pruned = gaussians.prune_low_visibility(
+                    opt.visibility_prune_min_views,
+                    opt.visibility_prune_min_contribution,
+                    opt.visibility_prune_max_fraction
+                )
+                if pruned > 0:
+                    print("\n[ITER {}] Visibility-aware pruning removed {} Gaussians".format(iteration, pruned))
 
             # Optimizer step
             if iteration < opt.iterations:

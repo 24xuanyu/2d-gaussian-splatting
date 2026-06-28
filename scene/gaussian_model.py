@@ -53,6 +53,9 @@ class GaussianModel:
         self.max_radii2D = torch.empty(0)
         self.xyz_gradient_accum = torch.empty(0)
         self.denom = torch.empty(0)
+        self.visibility_accum = torch.empty(0)
+        self.contribution_accum = torch.empty(0)
+        self.visibility_window_iters = 0
         self.optimizer = None
         self.percent_dense = 0
         self.spatial_lr_scale = 0
@@ -149,6 +152,7 @@ class GaussianModel:
         self.percent_dense = training_args.percent_dense
         self.xyz_gradient_accum = torch.zeros((self.get_xyz.shape[0], 1), device="cuda")
         self.denom = torch.zeros((self.get_xyz.shape[0], 1), device="cuda")
+        self.reset_visibility_stats()
 
         l = [
             {'params': [self._xyz], 'lr': training_args.position_lr_init * self.spatial_lr_scale, "name": "xyz"},
@@ -302,6 +306,9 @@ class GaussianModel:
 
         self.denom = self.denom[valid_points_mask]
         self.max_radii2D = self.max_radii2D[valid_points_mask]
+        if self.visibility_accum.numel() == valid_points_mask.shape[0]:
+            self.visibility_accum = self.visibility_accum[valid_points_mask]
+            self.contribution_accum = self.contribution_accum[valid_points_mask]
 
     def cat_tensors_to_optimizer(self, tensors_dict):
         optimizable_tensors = {}
@@ -344,6 +351,7 @@ class GaussianModel:
         self.xyz_gradient_accum = torch.zeros((self.get_xyz.shape[0], 1), device="cuda")
         self.denom = torch.zeros((self.get_xyz.shape[0], 1), device="cuda")
         self.max_radii2D = torch.zeros((self.get_xyz.shape[0]), device="cuda")
+        self.reset_visibility_stats()
 
     def densify_and_split(self, grads, grad_threshold, scene_extent, N=2):
         n_init_points = self.get_xyz.shape[0]
@@ -405,3 +413,49 @@ class GaussianModel:
     def add_densification_stats(self, viewspace_point_tensor, update_filter):
         self.xyz_gradient_accum[update_filter] += torch.norm(viewspace_point_tensor.grad[update_filter], dim=-1, keepdim=True)
         self.denom[update_filter] += 1
+
+    def reset_visibility_stats(self):
+        self.visibility_accum = torch.zeros((self.get_xyz.shape[0], 1), device="cuda")
+        self.contribution_accum = torch.zeros((self.get_xyz.shape[0], 1), device="cuda")
+        self.visibility_window_iters = 0
+
+    def add_visibility_stats(self, visibility_filter, radii):
+        if self.visibility_accum.shape[0] != self.get_xyz.shape[0]:
+            self.reset_visibility_stats()
+        visible = visibility_filter.detach()
+        if visible.sum() == 0:
+            self.visibility_window_iters += 1
+            return
+        with torch.no_grad():
+            opacity = self.get_opacity.detach()
+            radius_score = torch.log1p(radii[visible].float()).unsqueeze(-1)
+            self.visibility_accum[visible] += 1.0
+            self.contribution_accum[visible] += opacity[visible] * radius_score
+            self.visibility_window_iters += 1
+
+    def prune_low_visibility(self, min_views, min_contribution, max_fraction):
+        if self.visibility_window_iters <= 0 or self.get_xyz.shape[0] == 0:
+            return 0
+        visibility = self.visibility_accum.squeeze(-1)
+        contribution = self.contribution_accum.squeeze(-1) / torch.clamp(visibility, min=1.0)
+        candidates = torch.logical_and(visibility < min_views, contribution < min_contribution)
+        candidate_count = int(candidates.sum().item())
+        if candidate_count == 0:
+            self.reset_visibility_stats()
+            return 0
+
+        max_prune = max(1, int(self.get_xyz.shape[0] * max_fraction))
+        if candidate_count > max_prune:
+            candidate_idx = torch.nonzero(candidates, as_tuple=False).squeeze(-1)
+            score = contribution[candidate_idx] + visibility[candidate_idx] * min_contribution
+            selected = candidate_idx[torch.argsort(score)[:max_prune]]
+            prune_mask = torch.zeros_like(candidates)
+            prune_mask[selected] = True
+        else:
+            prune_mask = candidates
+
+        pruned = int(prune_mask.sum().item())
+        self.prune_points(prune_mask)
+        self.reset_visibility_stats()
+        torch.cuda.empty_cache()
+        return pruned

@@ -85,6 +85,9 @@ class OptimizationParams(ParamGroup):
         self.lambda_dssim = 0.2
         self.lambda_dist = 0.0
         self.lambda_normal = 0.05
+        self.edge_aware_normal = False
+        self.normal_edge_weight_min = 0.2
+        self.normal_edge_sensitivity = 2.0
         self.opacity_cull = 0.05
 
         self.densification_interval = 100
@@ -92,6 +95,12 @@ class OptimizationParams(ParamGroup):
         self.densify_from_iter = 500
         self.densify_until_iter = 15_000
         self.densify_grad_threshold = 0.0002
+        self.visibility_prune = False
+        self.visibility_prune_start_iter = 16_000
+        self.visibility_prune_interval = 1_000
+        self.visibility_prune_min_views = 2.0
+        self.visibility_prune_min_contribution = 0.01
+        self.visibility_prune_max_fraction = 0.05
         super().__init__(parser, "Optimization Parameters")
 
 def get_combined_args(parser : ArgumentParser):
